@@ -1,86 +1,185 @@
 """
-client.py
-Cliente del juego (Jugador 2) para el modo multijugador por LAN.
-El cliente se conecta al servidor, coloca sus barcos, y en su turno envía
-disparos. Todo lo que ve (tableros, resultados, turnos) viene del servidor.
-Ejecutar solo este modo:   python client.py
+Cliente juego Guerra Naval (Jugador 2) para el modo multijugador por LAN
+El cliente se conecta al servidor, envía su flota y, en su turno, sus disparos
+Todo lo que ve (tableros, resultados, turnos) viene del servidor
 """
 import socket
+import threading
+import time
 from game_logic import (
-    PUERTO, AGUA, TAMANO, Canal, Tablero,
-    parse_coordenada, a_texto_red, describir_jugada,
-    pedir_nombre, pedir_coordenada, colocar_flota_interactivo, mostrar_tableros,
+    PUERTO, AGUA, TAMANO, Canal,
+    parse_coordenada, a_texto_red, limpiar_nombre,
+    indice_frase, FRASE_ESPERA,
 )
-def jugar_partida(canal, nombre):
-    canal.enviar("NOMBRE", nombre)
-    msg = canal.recibir()
-    if msg[0] != "NOMBRE" or len(msg) < 2:
-        raise ConnectionError("Mensaje inicial inesperado del servidor.")
-    rival = msg[1]
-    print(f"\nConectado con {rival}.\n")
-    propio = Tablero()
-    colocar_flota_interactivo(propio)
-    canal.enviar("FLOTA", propio.serializar_flota())
-    print("\nEsperando a que empiece la partida...")
-    vista_rival = AGUA * (TAMANO * TAMANO)  # lo que sé del tablero enemigo
-    texto_pendiente = ""                    # resultado de la última jugada
-    def disparar():
-        bloqueadas = {(i // TAMANO, i % TAMANO) for i, ch in enumerate(vista_rival) if ch != AGUA}
-        fila, col = pedir_coordenada("Tu disparo", bloqueadas)
-        canal.enviar("DISPARO", a_texto_red(fila, col))
-    while True:
-        msg = canal.recibir()
-        tipo = msg[0]
-        if tipo == "RESULTADO" and len(msg) >= 4:
-            coord = parse_coordenada(msg[3])
-            atacante = "Tú" if msg[2] == "2" else rival
-            if coord:
-                texto_pendiente = describir_jugada(msg[1], atacante, coord[0], coord[1])
-        elif tipo == "ESTADO" and len(msg) >= 3:
-            vista_rival = msg[2]
-            mostrar_tableros(msg[1], msg[2])
-            if texto_pendiente:
-                print(texto_pendiente)
-                texto_pendiente = ""
-        elif tipo == "TURNO" and len(msg) >= 2:
-            if msg[1] == "2":
-                print("\n>>> ES TU TURNO")
-                disparar()
-            else:
-                print(f"\nTurno de {rival}. Esperando su disparo...")
-        elif tipo == "FIN" and len(msg) >= 3:
-            print(f"\n** FIN DE LA PARTIDA ** Ganador: {msg[2]}")
+
+class ClienteJuego:
+    def __init__(self, nombre, evento):
+        self.nombre = limpiar_nombre(nombre, "Cliente")
+        self.evento = evento
+        self.nombre_rival = ""
+        self.canal = None
+        self.mi_turno = False
+        self.terminada = False
+        self.cerrado = False
+        self.cod_vista = AGUA * (TAMANO * TAMANO)  #lo que se del tablero enemigo
+        self.kraken_casillas = set()
+        self._pendiente = None                     #resultado que espera a su estado
+        self._ultimo_quien = None                  #quien hizo el ultimo disparo
+        self._ultima_frase = 0.0                   #cuando envio su ultima frase
+
+    # -------------conexion-----------------
+    def conectar(self, host, puerto=PUERTO):   #se conecta con create_connection en un hilo
+        """Conecta en segundo plano para no congelar la ventana"""
+        threading.Thread(target=self._atender, args=(host, puerto), daemon=True).start()
+
+    def _atender(self, host, puerto):
+        try:
+            sock = socket.create_connection((host, puerto), timeout=10)
+        except OSError as e:
+            self.evento("error_conexion", texto=f"No se pudo conectar a {host}:{puerto}.\n{e}")
             return
-        elif tipo == "ERROR":
-            if len(msg) >= 2 and msg[1] == "COORDENADA_INVALIDA":
-                print("El servidor rechazó esa coordenada. Intenta con otra.")
-                disparar()
+        sock.settimeout(None)
+        self.canal = Canal(sock)
+        try:
+            self.canal.enviar("NOMBRE", self.nombre)
+            msg = self.canal.recibir()
+            if msg[0] != "NOMBRE" or len(msg) < 2:
+                raise ConnectionError("Mensaje inicial inesperado.")
+            self.nombre_rival = limpiar_nombre(msg[1], "Servidor")
+            self.evento("conectado", rival=self.nombre_rival)
+
+            while not self.cerrado:
+                self._procesar(self.canal.recibir())
+        except (ConnectionError, OSError, ValueError):
+            if not self.cerrado:
+                self.evento("desconexion")
+        finally:
+            self.canal.cerrar()
+
+    # ------------mensajes del servidor-----------
+    def _procesar(self, msg): #segun el mensaje que llega, reacciona
+        tipo = msg[0]
+        if tipo == "CLIMA" and len(msg) >= 3:
+            self.evento("clima", activa=(msg[1] == "1"), texto=msg[2])
+
+        elif tipo == "KRAKEN_ATAQUE" and len(msg) >= 5:
+            self.evento("kraken_ataque", jugador=int(msg[1]), fila=int(msg[2]),
+                        col=int(msg[3]), resultado=msg[4])
+
+        elif tipo == "KRAKEN" and len(msg) >= 7:
+            def decodificar(valor):
+                salida = set()
+                for par in valor.split("|"):
+                    try:
+                        f, c = par.split(",")
+                        salida.add((int(f), int(c)))
+                    except (ValueError, TypeError):
+                        continue
+                return salida
+            self.kraken_casillas = decodificar(msg[3]) if msg[1] == "1" else set()
+            self.evento("kraken", activo=(msg[1] == "1"), vida=int(msg[2]),
+                        casillas=self.kraken_casillas, anterior=decodificar(msg[4]),
+                        evento=msg[5], texto=msg[6])
+
+        elif tipo == "RESULTADO" and len(msg) >= 4:     #resultado guarda el resultado
+            self._pendiente = (msg[1], msg[2], msg[3])
+            self._ultimo_quien = msg[2]
+
+        elif tipo == "ESTADO" and len(msg) >= 3:   #estado actualiza los tableros
+            self.cod_vista = msg[2]
+            self.evento("estado", propio=msg[1], rival=msg[2])
+            if self._pendiente:
+                resultado, quien, coord_texto = self._pendiente
+                self._pendiente = None
+                coord = parse_coordenada(coord_texto)
+                if coord:
+                    mio = (quien == "2")
+                    atacante = self.nombre if mio else self.nombre_rival
+                    self.evento("resultado", resultado=resultado, mio=mio,
+                                atacante=atacante, fila=coord[0], col=coord[1])
+
+        elif tipo == "TURNO" and len(msg) >= 2:   #turno dice si le toca al jugador
+            self.mi_turno = (msg[1] == "2")
+            self.evento("turno", mio=self.mi_turno, nombre=self.nombre_rival)
+
+        elif tipo == "FIN" and len(msg) >= 3:   #fin anuncia el jugador 
+            self.terminada = True
+            self.mi_turno = False
+            self.evento("fin", ganador=msg[2], gane=(self._ultimo_quien == "2"))
+
+        elif tipo == "FRASE" and len(msg) == 3:   #frase predefinida (del rival o la propia confirmada)
+            indice = indice_frase(msg[2])
+            if indice is not None and msg[1] in ("1", "2"):
+                mio = (msg[1] == "2")
+                self.evento("frase", mio=mio, indice=indice,
+                            nombre=self.nombre if mio else self.nombre_rival)
+
+        elif tipo == "REVANCHA" and len(msg) >= 2:   #revancha reinicia
+            if msg[1] == "SI":
+                self.terminada = False
+                self.mi_turno = False
+                self.cod_vista = AGUA * (TAMANO * TAMANO)
+                self.kraken_casillas = set()
+                self._pendiente = None
+                self._ultimo_quien = None
+                self.evento("revancha")
             else:
-                print("[!] El servidor cerró la partida (el otro jugador se desconectó o hubo un error).")
-                return
+                self.evento("sin_revancha")
 
+        elif tipo == "ERROR":   #error avisa problemas o fallas
+            if len(msg) >= 2 and msg[1] == "COORDENADA_INVALIDA":
+                self.mi_turno = True
+                self.evento("rechazado")
+            else:
+                raise ConnectionError("El servidor cerró la partida.")
 
-def iniciar_cliente(host=None, puerto=PUERTO):
-    if not host:
-        host = input("IP del servidor (ej. 192.168.1.10): ").strip() or "127.0.0.1"
-    nombre = pedir_nombre("Tu nombre (Jugador Cliente): ")
-    try:
-        sock = socket.create_connection((host, puerto), timeout=10)
-    except OSError as e:
-        print(f"No se pudo conectar a {host}:{puerto} ({e}).")
-        print("Revisa la IP, que el servidor esté activo y que ambas máquinas estén en la misma red.")
-        return
-    sock.settimeout(None)
-    canal = Canal(sock)
-    try:
-        jugar_partida(canal, nombre)
-    except (ConnectionError, OSError):
-        print("\n[!] Se perdió la conexión con el servidor. La partida terminó.")
-    except KeyboardInterrupt:
-        print("\nSaliste de la partida.")
-    finally:
-        canal.cerrar()
+    # ----------acciones del jugador-----------------
+    def fijar_flota(self, tablero):
+        """La interfaz entrega el tablero ya armado se envía al servidor"""
+        self.canal.enviar("FLOTA", tablero.serializar_flota())
 
-if __name__ == "__main__":
-    iniciar_cliente()
-    
+    def disparar(self, fila, col):
+        """Envia un disparo. Devuelve False si no se pudo (no es su turno, repetido)"""
+        if not self.mi_turno or self.terminada or self.canal is None:
+            return False
+        if (self.cod_vista[fila * TAMANO + col] != AGUA and
+                (fila, col) not in self.kraken_casillas):
+            return False
+        self.mi_turno = False
+        try:
+            self.canal.enviar("DISPARO", a_texto_red(fila, col))
+        except OSError:
+            return False
+        return True
+
+    def enviar_frase(self, indice):
+        """Envia una frase predefinida. Devuelve False si no es válida o escribe muy seguido"""
+        indice = indice_frase(indice)
+        ahora = time.monotonic()
+        if indice is None or self.canal is None or ahora - self._ultima_frase < FRASE_ESPERA:
+            return False
+        try:
+            self.canal.enviar("FRASE", indice)
+        except OSError:
+            return False
+        self._ultima_frase = ahora
+        return True
+
+    def responder_revancha(self, quiero):
+        """La interfaz avisa si el jugador quiere jugar otra vez"""
+        if self.terminada and self.canal:
+            try:
+                self.canal.enviar("REVANCHA", "SI" if quiero else "NO")
+            except OSError:
+                pass
+
+    # -----------cierre------------
+    def cerrar(self):
+        self.cerrado = True
+        if self.canal:
+            if self.terminada:
+                try:
+                    self.canal.enviar("REVANCHA", "NO")  
+                except OSError:
+                    pass
+            self.canal.cerrar()
