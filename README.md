@@ -1,4 +1,4 @@
-##Proyecto integrador Guerra Naval
+## Proyecto integrador Guerra Naval
 
 Integrantes: Danae Sánchez, Johanna Parra, Gabriela Domínguez
 
@@ -7,7 +7,7 @@ Juego de estrategia por turnos para dos personas, desarrollado en Python con Tki
 
 El juego permite compartir una computadora o competir desde dos equipos conectados a una red de área local (LAN).
 
--Inicio rápido
+### Inicio rápido
 
 Se recomienda Python 3.10 o posterior con Tkinter, un entorno gráfico y una resolución mínima de 1024 × 768 píxeles. La aplicación necesita permisos de escritura para guardar los perfiles y generar los archivos temporales de audio.
 
@@ -20,12 +20,11 @@ python juego.py"
 En Windows también puede utilizar "py" en lugar de "python". El menú inicia el servidor o el cliente según la opción elegida.
 
 **Audio opcional.** En Windows, el juego puede reproducir música y efectos mediante `winsound`. Para utilizar el mezclador de Pygame, recomendado para la música en otros sistemas, ejecute `python -m pip install pygame`.
- Modos de juego
-- Dos jugadores en una computadora
-
+ **Modos de juego**
+### Dos jugadores en una computadora:
 Seleccione **Dos jugadores** e introduzca dos alias distintos. Active la pantalla de relevo si desea ocultar la flota al pasar la computadora al otro participante.
 
-### Partida en red local
+### Partida en red local:
 
 Ambos equipos deben utilizar la misma versión del proyecto y tener conectividad IPv4 entre sí.
 
@@ -64,7 +63,7 @@ En el modo local, una instancia gestiona ambos tableros. En el modo LAN, el anfi
 
 Un hilo recibe los mensajes de red y los coloca en una cola. La interfaz procesa esos eventos para mantener la ventana activa mientras espera la siguiente acción.
 
- Archivo y su Responsabilidad 
+## Archivo y su Responsabilidad 
 
 -juego.py  Inicia la aplicación. 
 -interfaz.py  Gestiona las pantallas, los controles, los tableros y los eventos. 
