@@ -3,7 +3,9 @@ sonidos.py
 Efectos de sonido para Guerra Naval usando solo la biblioteca estándar.
 
 Los sonidos se sintetizan al iniciar (archivos .wav temporales), así que no
-hace falta descargar nada.
+hace falta descargar nada. Para usar TUS sonidos, crea una carpeta "sonidos"
+junto a este archivo y guarda ahí tus archivos. El nombre del archivo es el
+nombre del sonido y reemplaza al generado:
 
     agua, tocado, hundido, victoria, derrota,
     colocar, error, conectado, clic        (ej: sonidos/tocado.wav)
@@ -24,7 +26,6 @@ import subprocess
 import sys
 import tempfile
 import wave
-import threading
 
 FRECUENCIA = 22050
 CARPETA_PROPIA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sonidos")
@@ -86,6 +87,11 @@ def _guardar_wav(ruta, muestras):
 
 # ---------- Catálogo de efectos ----------
 
+def _motivo(*notas):
+    return _concat(*[_tono(hz, .105 if i < len(notas)-1 else .21, .4)
+                     for i, hz in enumerate(notas)])
+
+
 def _efectos():
     return {
         # 💦 chapoteo
@@ -124,6 +130,15 @@ def _efectos():
         "tormenta": lambda: _mezclar(_ruido(1.2, 0.9, 0.97), _tono(95, 1.15, 0.75, fin=35),
                                        _concat(_silencio(.08), _ruido(.55, .55, .82))),
         # Reacciones rápidas para el modo multijugador
+        "saludo": lambda: _motivo(392, 523, 659),
+        "suerte": lambda: _motivo(523, 659, 784, 1047),
+        "acierto": lambda: _motivo(784, 1047),
+        "casi": lambda: _motivo(880, 740, 622),
+        "sorpresa": lambda: _motivo(330, 660, 988),
+        "pensar": lambda: _motivo(440, 494, 440),
+        "prisa": lambda: _motivo(880, 660, 880, 660),
+        "respeto": lambda: _motivo(523, 392, 523, 784),
+        "revancha": lambda: _motivo(392, 523, 392, 659),
         "alegria": lambda: _concat(_tono(660, 0.10, 0.45), _tono(880, 0.12, 0.45), _tono(1047, 0.18, 0.45)),
         "tristeza": lambda: _concat(_tono(440, 0.18, 0.4, fin=350), _tono(330, 0.28, 0.4, fin=220)),
         "enojo": lambda: _concat(_tono(180, 0.12, 0.5, forma="cuadrada", fin=110), _tono(130, 0.18, 0.5, forma="cuadrada", fin=80)),
@@ -144,7 +159,8 @@ class Sonidos:
         self._pygame = self._iniciar_pygame()
         self._comando = self._detectar_reproductor()
         self._musica_activa = False
-        self._temporizador_musica = None
+        self._fondo = None
+        self._en_partida = False
         try:
             self._dir = tempfile.mkdtemp(prefix="guerra_naval_")
             atexit.register(shutil.rmtree, self._dir, True)
@@ -163,6 +179,8 @@ class Sonidos:
                 pista.extend(_mezclar(tono, bajo))
             _guardar_wav(os.path.join(self._dir, "musica.wav"), pista)
             self.rutas["musica"] = os.path.join(self._dir, "musica.wav")
+            self.rutas["ambiente"] = os.path.join(self._dir, "ambiente.wav")
+            _guardar_wav(self.rutas["ambiente"], (v*.30 for v in pista))
         except Exception:
             self.rutas = {}
         self._cargar_propios()
@@ -202,44 +220,47 @@ class Sonidos:
                 return cmd
         return None
 
-    def iniciar_musica(self):
-        """Inicia en bucle una banda sonora ambiental original."""
-        if not self.activo or self._musica_activa or "musica" not in self.rutas:
+    def iniciar_musica(self, partida=False):
+        """Mantiene dos niveles sin reiniciar el tema en cada turno."""
+        if not self.activo or "musica" not in self.rutas:
             return
-        self._musica_activa = True
-        self._poner_musica()
-
-    def _poner_musica(self):
-        if not self._musica_activa:
+        if self._musica_activa and self._en_partida == partida:
             return
-        ruta = self.rutas.get("musica")
+        self._en_partida = partida
         try:
             if self._pygame:
-                self._pygame.mixer.music.load(ruta)
-                self._pygame.mixer.music.set_volume(0.22)
-                self._pygame.mixer.music.play(-1)
+                canal = self._pygame.mixer.music
+                if not self._musica_activa:
+                    canal.load(self.rutas["musica"])
+                canal.set_volume(.07 if partida else .22)
+                if not self._musica_activa:
+                    canal.play(-1)
             elif sys.platform.startswith("win"):
-                import winsound
-                winsound.PlaySound(ruta, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP)
-            elif self._comando:
-                # Reproductores externos no ofrecen un bucle uniforme; pygame es la opción recomendada.
-                pass
-        except Exception:
-            pass
+                # PlaySound admite una pista por proceso. El canal de fondo
+                # sale al cerrarse la tubería, incluso si se cierra el juego.
+                if self._fondo is None or self._fondo.poll() is not None:
+                    self._fondo = subprocess.Popen(
+                        [sys.executable, os.path.abspath(__file__), "--fondo"],
+                        stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+                ruta = self.rutas["ambiente" if partida else "musica"]
+                self._fondo.stdin.write((ruta+"\n").encode("utf-8"))
+                self._fondo.stdin.flush()
+            else:
+                return
+            self._musica_activa = True
+        except (OSError, RuntimeError, ValueError):
+            self._musica_activa = False
 
     def detener_musica(self):
         self._musica_activa = False
-        if self._temporizador_musica:
-            self._temporizador_musica.cancel()
-            self._temporizador_musica = None
-        try:
-            if self._pygame:
-                self._pygame.mixer.music.stop()
-            elif sys.platform.startswith("win"):
-                import winsound
-                winsound.PlaySound(None, 0)
-        except Exception:
-            pass
+        if self._fondo is not None:
+            proceso, self._fondo = self._fondo, None
+            try:
+                proceso.stdin.close()
+            except OSError:
+                pass
+        if self._pygame:
+            self._pygame.mixer.music.stop()
 
     def reproducir(self, nombre):
         if not self.activo:
@@ -255,18 +276,18 @@ class Sonidos:
             elif sys.platform.startswith("win"):
                 import winsound
                 winsound.PlaySound(ruta, winsound.SND_FILENAME | winsound.SND_ASYNC)
-                if self._musica_activa:
-                    duraciones = {"agua": .5, "tocado": .6, "hundido": 1.7,
-                                  "victoria": .9, "derrota": 1.4, "colocar": .2,
-                                  "conectado": .4, "error": .3, "kraken": 2.0}
-                    if self._temporizador_musica:
-                        self._temporizador_musica.cancel()
-                    self._temporizador_musica = threading.Timer(
-                        duraciones.get(nombre, .8), self._poner_musica)
-                    self._temporizador_musica.daemon = True
-                    self._temporizador_musica.start()
             elif self._comando:
                 subprocess.Popen(self._comando + [ruta],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
+
+if __name__ == "__main__" and sys.argv[1:] == ["--fondo"]:
+    import winsound
+    for linea in sys.stdin.buffer:
+        try:
+            winsound.PlaySound(linea.decode("utf-8").strip(),
+                               winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP)
+        except RuntimeError:
+            continue
+    winsound.PlaySound(None, 0)

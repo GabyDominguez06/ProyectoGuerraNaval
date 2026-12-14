@@ -3,6 +3,7 @@ Cliente juego Guerra Naval (Jugador 2) para el modo multijugador por LAN
 El cliente se conecta al servidor, envía su flota y, en su turno, sus disparos
 Todo lo que ve (tableros, resultados, turnos) viene del servidor
 """
+import json
 import socket
 import threading
 import time
@@ -11,6 +12,26 @@ from game_logic import (
     parse_coordenada, a_texto_red, limpiar_nombre,
     indice_frase, FRASE_ESPERA,
 )
+
+def explicar_error_conexion(error, host, puerto):
+    """Convierte un error de red en una explicación con lo que hay que revisar"""
+    base = f"No se pudo conectar a {host}:{puerto}."
+    codigo = getattr(error, "winerror", None) or getattr(error, "errno", None)
+    if isinstance(error, socket.gaierror):
+        causa = "La dirección IP no es válida. Revisa que esté bien escrita (por ejemplo 192.168.1.10)."
+    elif isinstance(error, ConnectionRefusedError) or codigo in (111, 10061):
+        causa = ("El equipo respondió, pero no hay ninguna partida esperando. "
+                 "Primero el otro jugador debe elegir «Crear partida» y dejarla abierta.")
+    elif isinstance(error, TimeoutError) or codigo in (110, 10060):
+        causa = ("El equipo no respondió. Revisa tres cosas: (1) que la IP sea la que muestra el servidor, "
+                 "(2) que las dos computadoras estén en la misma red (en máquinas virtuales, con adaptador "
+                 "en modo puente) y (3) que el firewall del servidor permita el puerto " + str(puerto) + ".")
+    elif codigo in (101, 113, 10051, 10065):
+        causa = "No hay camino de red hasta esa IP. Revisa que las dos computadoras estén en la misma red."
+    else:
+        causa = f"Detalle técnico: {error}"
+    return base + "\n\n" + causa
+
 
 class ClienteJuego:
     def __init__(self, nombre, evento):
@@ -36,15 +57,17 @@ class ClienteJuego:
         try:
             sock = socket.create_connection((host, puerto), timeout=10)
         except OSError as e:
-            self.evento("error_conexion", texto=f"No se pudo conectar a {host}:{puerto}.\n{e}")
+            self.evento("error_conexion", texto=explicar_error_conexion(e, host, puerto))
             return
-        sock.settimeout(None)
         self.canal = Canal(sock)
         try:
+            if self.cerrado:
+                return
             self.canal.enviar("NOMBRE", self.nombre)
             msg = self.canal.recibir()
             if msg[0] != "NOMBRE" or len(msg) < 2:
                 raise ConnectionError("Mensaje inicial inesperado.")
+            sock.settimeout(None)
             self.nombre_rival = limpiar_nombre(msg[1], "Servidor")
             self.evento("conectado", rival=self.nombre_rival)
 
@@ -52,7 +75,10 @@ class ClienteJuego:
                 self._procesar(self.canal.recibir())
         except (ConnectionError, OSError, ValueError):
             if not self.cerrado:
-                self.evento("desconexion")
+                if self.nombre_rival:
+                    self.evento("desconexion")
+                else:
+                    self.evento("error_conexion", texto=f"{host}:{puerto} no completó el saludo. Verifica que sea una sala de Guerra Naval disponible.")
         finally:
             self.canal.cerrar()
 
@@ -87,7 +113,8 @@ class ClienteJuego:
 
         elif tipo == "ESTADO" and len(msg) >= 3:   #estado actualiza los tableros
             self.cod_vista = msg[2]
-            self.evento("estado", propio=msg[1], rival=msg[2])
+            hundidos = [[tuple(pos) for pos in barco] for barco in json.loads(msg[3])] if len(msg)>3 else []
+            self.evento("estado", propio=msg[1], rival=msg[2], hundidos=hundidos)
             if self._pendiente:
                 resultado, quien, coord_texto = self._pendiente
                 self._pendiente = None
@@ -140,6 +167,8 @@ class ClienteJuego:
 
     def disparar(self, fila, col):
         """Envia un disparo. Devuelve False si no se pudo (no es su turno, repetido)"""
+        if not (0 <= fila < TAMANO and 0 <= col < TAMANO):
+            return False
         if not self.mi_turno or self.terminada or self.canal is None:
             return False
         if (self.cod_vista[fila * TAMANO + col] != AGUA and

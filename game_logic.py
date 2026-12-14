@@ -1,6 +1,7 @@
 """
 Lógica del juego Guerra Naval
 """
+from copy import deepcopy
 import random
 import threading
 #----------Constantes----------
@@ -16,7 +17,7 @@ RES_HUNDIDO = "HUNDIDO"
 RES_KRAKEN = "KRAKEN"                 #KRAKEN: disparo que golpea al Kraken
 RES_KRAKEN_MUERTO = "KRAKEN_MUERTO"   #KRAKEN: disparo que lo derrota
 KRAKEN_VIDA = 5                       #KRAKEN: puntos de vida
-KRAKEN_APARICIONES = 2                #KRAKEN: máximo de apariciones por partida
+KRAKEN_APARICIONES = 2                #KRAKEN: veces que aparece en cada partida (minimo 2)
 KRAKEN_MAX_TURNOS = 10                #KRAKEN: turnos que aguanta en el tablero antes de huir
 FLOTA = [
     ("Portaaviones", 5),
@@ -69,19 +70,19 @@ def limpiar_nombre(nombre, defecto="Jugador"):
 # Cada frase es (emoji, texto, sonido o None). Por la red viaja SOLO el número de la frase,
 # nunca texto escrito por el jugador: asi nadie puede enviar insultos ni romper el protocolo.
 FRASES = [
-    ("👋", "¡Hola, capitán!", None),
-    ("🍀", "¡Buena suerte!", None),
-    ("👍", "¡Buen tiro!", None),
-    ("😅", "¡Uy, por poco!", None),
-    ("😮", "¡No me lo esperaba!", None),
+    ("👋", "¡Hola, capitán!", "saludo"),
+    ("🍀", "¡Buena suerte!", "suerte"),
+    ("👍", "¡Buen tiro!", "acierto"),
+    ("😅", "¡Uy, por poco!", "casi"),
+    ("😮", "¡No me lo esperaba!", "sorpresa"),
     ("😀", "¡Qué alegría!", "alegria"),
     ("😢", "¡Qué mala suerte!", "tristeza"),
     ("😡", "¡Eso no se vale!", "enojo"),
     ("😏", "Tu flota está en peligro", "burla"),
-    ("🤔", "Déjame pensar...", None),
-    ("⏳", "¡Apúrate, capitán!", None),
-    ("🤝", "¡Buena partida!", None),
-    ("🔄", "¿Revancha?", None),
+    ("🤔", "Déjame pensar...", "pensar"),
+    ("⏳", "¡Apúrate, capitán!", "prisa"),
+    ("🤝", "¡Buena partida!", "respeto"),
+    ("🔄", "¿Revancha?", "revancha"),
 ]
 FRASE_ESPERA = 1.5   #segundos minimos entre dos frases del mismo jugador (evita el spam)
 
@@ -168,6 +169,10 @@ class Tablero:
         Con ocultar_barcos=True no revela donde hay barcos sin tocar"""
         texto = "".join("".join(fila) for fila in self.celdas)
         return texto.replace(BARCO, AGUA) if ocultar_barcos else texto
+
+    def hundidos(self):
+        """Solo se comparte la geometría de los barcos ya destruidos."""
+        return [b["celdas"] for b in self.barcos if len(b["tocadas"]) == b["tam"]]
 
     def serializar_flota(self):
         """Posición de los barcos como texto, para enviarla por la red"""
@@ -274,7 +279,6 @@ class PartidaLocal:
         self.tableros = {1: Tablero(), 2: Tablero()}
         self.turno = random.choice([1, 2])  #asignacion aleatoria de quien empieza
         self.ganador = None
-        self.hundidos = {1: 0, 2: 0}
         self.kraken = Kraken()   #KRAKEN
         self.rondas = 0          #KRAKEN: turnos jugados
         self.avisos = []         # avisos pendientes para la interfaz
@@ -292,8 +296,6 @@ class PartidaLocal:
             return self.kraken.recibir_golpe()
         rival = 3 - self.turno
         resultado = self.tableros[rival].recibir_disparo(fila, col)
-        if resultado == RES_HUNDIDO:
-            self.hundidos[self.turno] += 1
         if self.tableros[rival].todos_hundidos():
             self.ganador = self.turno
         return resultado
@@ -357,11 +359,12 @@ class PartidaLocal:
             return
         j = random.choice(list(candidatos))
         f, c = random.choice(candidatos[j])
+        anterior = deepcopy(self.tableros[j])
         resultado = self.tableros[j].recibir_disparo(f, c)
         texto = f"¡El Kraken atacó un barco de {self.nombres[j]} en {etiqueta(f, c)}!"
         if resultado == RES_HUNDIDO:
             texto += "\n¡Y lo HUNDIÓ!"
-        self.avisos.append(("ataque", texto, j, f, c, resultado))
+        self.avisos.append(("ataque", texto, j, f, c, resultado, set(self.kraken.casillas), anterior))
 
 # -------------Canal por socket------------
 class Canal:
@@ -381,7 +384,9 @@ class Canal:
 
     def recibir(self):
         """Lista de campos del siguiente mensaje, connectionError si el otro lado se fue"""
-        linea = self.lector.readline()
+        linea = self.lector.readline(4097)
+        if len(linea) > 4096 or (linea and not linea.endswith("\n")):
+            raise ConnectionError("Mensaje incompleto o demasiado largo")
         if not linea:
             raise ConnectionError("El otro jugador se desconecto")
         return linea.strip().split(SEP)

@@ -4,6 +4,8 @@ Jugador 1 para el modo multijugador por LAN
 El servidor es la autoridad de la partida: valida cada disparo, lo procesa,
 actualiza los tableros y envía los resultados al cliente
 """
+import json
+import os
 import random
 import socket
 import threading
@@ -28,6 +30,30 @@ def ip_local():
             return socket.gethostbyname(socket.gethostname())
         except OSError:
             return "127.0.0.1"
+
+def ips_locales():
+    """Todas las IP de este equipo en la red (sin 127.0.0.1), la más probable primero.
+    Sirve para que el otro jugador pruebe con otra si la primera no conecta (por ejemplo
+    en máquinas virtuales o equipos con varias tarjetas de red)"""
+    ips = []
+    principal = ip_local()
+    if principal:
+        ips.append(principal)
+    candidatas = []
+    try:
+        candidatas += socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        pass
+    try:
+        candidatas += [r[4][0] for r in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+    except OSError:
+        pass
+    for ip in candidatas:
+        if ip not in ips:
+            ips.append(ip)
+    # se descartan la IP de "esta misma computadora" y las direcciones sin red (169.254.x.x)
+    return [ip for ip in ips if not ip.startswith(("127.", "169.254.", "0."))]
+
 
 class ServidorJuego:
     def __init__(self, nombre, evento):
@@ -56,7 +82,8 @@ class ServidorJuego:
         """Abre el puerto y espera al cliente en segundo plano
         Devuelve la IP que debe usar el cliente. Lanza OSError si el puerto no esta libre"""
         self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name != "nt":   # en Windows SO_REUSEADDR deja abrir dos servidores en el mismo puerto
+            self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             self.srv.bind(("0.0.0.0", puerto))
             self.srv.listen(1)
@@ -69,13 +96,26 @@ class ServidorJuego:
     def _atender(self): #queda en bucle recibiendo mensajes 
         """Hilo de red, espera al cliente y procesa lo que va enviando"""
         try:
-            conn, _ = self.srv.accept()
-            self.canal = Canal(conn)
-            msg = self.canal.recibir()
-            if msg[0] != "NOMBRE" or len(msg) < 2:
-                raise ConnectionError("Mensaje inicial inesperado.")
-            self.nombre_rival = limpiar_nombre(msg[1], "Cliente")
-            self.canal.enviar("NOMBRE", self.nombre)
+            while not self.cerrado:
+                conn, _ = self.srv.accept()
+                self.canal = Canal(conn)
+                if self.cerrado:
+                    return
+                try:
+                    conn.settimeout(10)
+                    msg = self.canal.recibir()
+                    if len(msg) != 2 or msg[0] != "NOMBRE":
+                        raise ConnectionError("Saludo inválido")
+                    self.nombre_rival = limpiar_nombre(msg[1], "Cliente")
+                    self.canal.enviar("NOMBRE", self.nombre)
+                    conn.settimeout(None)
+                    break
+                except (OSError, ValueError):
+                    self.canal.cerrar()
+                    self.canal = None
+            if self.cerrado:
+                return
+            self.srv.close()  # sala completa
             self.evento("conectado", rival=self.nombre_rival)
 
             while not self.cerrado:
@@ -99,6 +139,8 @@ class ServidorJuego:
     def fijar_flota(self, tablero):
         """La interfaz entrega el tablero ya armado del jugador servidor"""
         with self.lock:
+            if self.tab_srv is not None:
+                return
             self.tab_srv = tablero
             self._intentar_empezar()
 
@@ -109,6 +151,8 @@ class ServidorJuego:
             self.evento("error", texto="El otro jugador envió una flota inválida.")
             return
         with self.lock:
+            if self.tab_cli is not None:
+                return
             self.tab_cli = tablero
             self._intentar_empezar()
 
@@ -126,6 +170,8 @@ class ServidorJuego:
     def disparar(self, fila, col):
         """Disparo del jugador servidor, devuelve False si no se pudo"""
         with self.lock:
+            if not (0 <= fila < TAMANO and 0 <= col < TAMANO):
+                return False
             if not self.empezo or self.terminada or self.turno != 1:
                 return False
             es_kraken = self.kraken.activo and (fila, col) in self.kraken.casillas
@@ -249,8 +295,10 @@ class ServidorJuego:
 
     def _publicar_estado(self):
         """Envia al cliente su vista y avisa a la interfaz del servidor"""
-        self.canal.enviar("ESTADO", self.tab_cli.codificar(False), self.tab_srv.codificar(True))
-        self.evento("estado", propio=self.tab_srv.codificar(False), rival=self.tab_cli.codificar(True))
+        self.canal.enviar("ESTADO", self.tab_cli.codificar(False), self.tab_srv.codificar(True),
+                          json.dumps(self.tab_srv.hundidos()))
+        self.evento("estado", propio=self.tab_srv.codificar(False), rival=self.tab_cli.codificar(True),
+                    hundidos=self.tab_cli.hundidos())
 
     def _anunciar_turno(self):
         self.canal.enviar("TURNO", self.turno)
@@ -289,6 +337,8 @@ class ServidorJuego:
 
     def _revancha_del_cliente(self, msg):
         with self.lock:
+            if not self.terminada:
+                return
             self.resp_cli = len(msg) > 1 and msg[1] == "SI"
             self._resolver_revancha()
 

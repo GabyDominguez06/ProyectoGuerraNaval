@@ -3,6 +3,8 @@ interfaz grafica del juego Guerra Naval hecha con tkinter
 El archivo juego.py abre esta interfaz
 """
 import math
+from escenas import AvisoKraken, Costa, Radio, premiacion
+import ipaddress
 import queue
 import tkinter as tk
 from tkinter import messagebox, simpledialog
@@ -13,7 +15,7 @@ from game_logic import (
     Tablero, PartidaLocal, describir_jugada, limpiar_nombre,
     RES_AGUA, RES_HUNDIDO, RES_KRAKEN, RES_KRAKEN_MUERTO, KRAKEN_VIDA, FRASES,
 )
-from server import ServidorJuego
+from server import ServidorJuego, ips_locales
 from client import ClienteJuego
 from sonidos import Sonidos
 from perfil import PerfilesCapitanes
@@ -21,24 +23,29 @@ from perfil import PerfilesCapitanes
 # ------------------- Estilo------------------
 CELDA = 36
 MARGEN = 26
-FONDO = "#0b2239"
-PANEL = "#12304d"
+FONDO = "#061928"
+PANEL = "#12344c"
 TEXTO = "#eaf2f8"
-ACENTO = "#f5b041"
+ACENTO = "#ffbc60"
 COLOR_AGUA = "#2a7ab0"
 COLOR_BARCO = "#8d99a6"
 COLOR_TOCADO = "#c0392b"
 COLOR_HUNDIDO = "#641e16"
 COLOR_LINEA = "#154360"
-AGUA_CLARA = "#3a9ad0"      #colores del mar (arriba claro, abajo oscuro)
-AGUA_OSCURA = "#1b5e8e"
+AGUA_CLARA = "#147e93"      #colores del mar (arriba claro, abajo oscuro)
+AGUA_OSCURA = "#0a3456"
 COLOR_OLA = "#8cc8ea"
-REJILLA = "#2f7fb3"
+REJILLA = "#30889d"
 PASOS_EXPLOSION = 10        #cuadros que dura una explosion (cada uno ~60 ms)
 PASOS_KRAKEN = 14           #cuadros que dura que el Kraken emerja o se hunda
 PASOS_NADO = 14             #cuadros que dura el nado del Kraken a su nueva zona
-FUENTE = ("Times New Roman", 11)
-FUENTE_NEGRITA = ("Times New Roman", 11, "bold")
+PAUSA_TURNO_MS = 2200       #modo local: tiempo que se ve el resultado antes de pasar el turno solo
+AZUL_PROPIO = "#116778"     #tu tablero
+ROJO_ENEMIGO = "#b34346"    #tablero enemigo (donde se dispara)
+VERDE_TURNO = "#1e8449"     #es tu turno
+GRIS_ESPERA = "#566573"     #esperando
+FUENTE = ("Segoe UI", 11)
+FUENTE_NEGRITA = ("Segoe UI", 11, "bold")
 
 REGLAS = (
     "Cada jugador tiene un tablero de 10x10 y una flota de 5 barcos:\n"
@@ -47,13 +54,13 @@ REGLAS = (
     "2. Por turnos, haz clic en una casilla del tablero ENEMIGO para disparar.\n"
     "3. Verás si fue agua, tocado o hundido.\n"
     "4. Gana quien hunda primero todos los barcos del rival.\n\n"
-    "Mar azul = sin explorar, ondas blancas = agua, fuego = tocado, "
-    "barco oscuro = hundido, barcos grises = los tuyos.\n\n"
+    "Mar azul = sin explorar, ondas blancas = agua, brasas = tocado, "
+    "barco cruz = hundido, barcos grises = los tuyos.\n\n"
     "¡La venganza del Kraken! (modo local y modo en red)\n"
     "Después de unos turnos puede despertar un Kraken (zona morada de 2x2) con 5 de vida.\n"
     "Disparen a su zona para golpearlo, ¡pero nada y cambia de lugar en cada turno!\n"
-    "Cada 2 turnos ataca un barco de cualquiera de los dos.\n"
-    "Puede aparecer hasta dos veces por partida.\n"
+    "Cada 2 turnos lanza una esfera de tinta a distancia contra una de las flotas.\n"
+    "Aparece 2 veces por partida: si lo derrotan, o se cansa y huye, vuelve más tarde.\n"
     "Si lo derrotan, ¡los héroes del océano salvan la flota!\n\n"
     "En modo red puedes enviar frases y emojis al otro jugador con el botón 💬 Frases."
 )
@@ -61,10 +68,10 @@ REGLAS = (
 def boton(master, texto, comando, ancho=None):
     return tk.Button(master, text=texto, command=comando, font=FUENTE_NEGRITA, bg=ACENTO,
                      fg="#1b1b1b", activebackground="#f8c471", relief="flat",
-                     padx=12, pady=6, width=ancho)
+                     cursor="hand2", padx=12, pady=5, width=ancho)
 
 def etiqueta_texto(master, texto, tam=11, negrita=False, color=TEXTO, fondo=FONDO):
-    return tk.Label(master, text=texto, font=("Times New Roman", tam, "bold" if negrita else "normal"),
+    return tk.Label(master, text=texto, font=("Segoe UI", tam, "bold" if negrita else "normal"),
                     fg=color, bg=fondo)
 
 def mezclar(c1, c2, t):
@@ -87,7 +94,7 @@ class TableroVista(tk.Canvas):
         self.ultima = None    
         self.al_hacer_clic = al_hacer_clic
         self.al_pasar = al_pasar
-        self.barcos = None    #opcional: casillas exactas de cada barco (si no, se deducen del tablero)
+        self.barcos = None    # casillas exactas de cada barco conocido
         self.explosiones = [] #explosiones en curso: [fila, col, paso, tipo]
         self.ticks = 0        #contador del reloj de animacion
         self.kraken = None    #KRAKEN: casillas que ocupa (o None si no hay Kraken)
@@ -149,6 +156,8 @@ class TableroVista(tk.Canvas):
             cambio = True
         if cambio:
             self.dibujar()
+        elif self.ticks % 3 == 0 and not self.kraken and TOCADO in self.codigo:
+            self._animar_brasas()
         self.after(60, self._animar)
 
     def explotar(self, fila, col, tipo):
@@ -218,8 +227,8 @@ class TableroVista(tk.Canvas):
         self.delete("all")
         for i in range(TAMANO):
             centro = MARGEN + i * CELDA + CELDA / 2
-            self.create_text(centro, MARGEN / 2, text=str(i + 1), fill=TEXTO, font=("Times New Roman", 9, "bold"))
-            self.create_text(MARGEN / 2, centro, text=chr(ord("A") + i), fill=TEXTO, font=("Times New Roman", 9, "bold"))
+            self.create_text(centro, MARGEN / 2, text=str(i + 1), fill=TEXTO, font=("Segoe UI", 9, "bold"))
+            self.create_text(MARGEN / 2, centro, text=chr(ord("A") + i), fill=TEXTO, font=("Segoe UI", 9, "bold"))
 
         self._dibujar_agua()
         if self.tormenta:
@@ -240,9 +249,9 @@ class TableroVista(tk.Canvas):
                 simbolo = self.codigo[f * TAMANO + c]
                 cx, cy = MARGEN + c * CELDA + CELDA / 2, MARGEN + f * CELDA + CELDA / 2
                 if simbolo == TOCADO:
-                    self._llama(cx, cy, 1.0)
+                    self._impacto(cx, cy)
                 elif simbolo == HUNDIDO:
-                    self._llama(cx, cy, 0.7)
+                    self._naufragio(cx, cy)
                 elif simbolo == FALLO:      #disparo al agua: ondas
                     self.create_oval(cx - 5, cy - 5, cx + 5, cy + 5, outline="white", width=2)
                     self.create_oval(cx - 11, cy - 11, cx + 11, cy + 11, outline="#d6eaf8")
@@ -263,6 +272,7 @@ class TableroVista(tk.Canvas):
         for e in self.explosiones:
             self._dibujar_explosion(e)
 
+        self.dibujar_tinta()
         if self.preview:
             casillas, valido = self.preview
             color = "#2ecc71" if valido else "#e74c3c"
@@ -293,37 +303,16 @@ class TableroVista(tk.Canvas):
                                  fill=COLOR_OLA, smooth=True)
 
     # ---- barcos ----
+    def dibujar_tinta(self):
+        self.delete("esfera")
+        for x, y, radio, tono in getattr(self, "tinta", ()):
+            self.create_oval(x-radio,y-radio,x+radio,y+radio,fill=tono,outline="",tags="esfera")
+
     def _grupos_barcos(self):
-        """Devuelve [(casillas, horizontal)] con los barcos que hay que dibujar.
-        Si se conocen las posiciones exactas (self.barcos) se usan; si no, se deducen
-        mirando las casillas vecinas (asi funciona tambien en el modo LAN)"""
-        T = TAMANO
-        S = {(f, c) for f in range(T) for c in range(T)
-             if self.codigo[f * T + c] in (BARCO, TOCADO, HUNDIDO)}
-        if self.barcos:
-            return [(list(cs), len(cs) < 2 or cs[0][0] == cs[1][0])
-                    for cs in self.barcos if all(x in S for x in cs)]
-        horiz, vert = set(), set()
-        for f, c in S:
-            h = (f, c - 1) in S or (f, c + 1) in S
-            v = (f - 1, c) in S or (f + 1, c) in S
-            (vert if v and not h else horiz).add((f, c))
-        grupos = []
-        for f, c in sorted(horiz):
-            if (f, c - 1) in horiz:
-                continue
-            cs = [(f, c)]
-            while (f, cs[-1][1] + 1) in horiz:
-                cs.append((f, cs[-1][1] + 1))
-            grupos.append((cs, True))
-        for f, c in sorted(vert):
-            if (f - 1, c) in vert:
-                continue
-            cs = [(f, c)]
-            while (cs[-1][0] + 1, c) in vert:
-                cs.append((cs[-1][0] + 1, c))
-            grupos.append((cs, False))
-        return grupos
+        """Nunca unir impactos vecinos. Cada casco tiene su propia lista."""
+        return [(cs, cs[0][0] == cs[1][0]) for cs in self.barcos or []
+                if len(cs) >= 2 and all(self.codigo[f*TAMANO+c] in (BARCO, TOCADO, HUNDIDO)
+                                       for f,c in cs)]
 
     def _dibujar_barco(self, casillas, horizontal):
         """Barco visto desde arriba: casco con proa en punta, cubierta y cabinas"""
@@ -339,27 +328,71 @@ class TableroVista(tk.Canvas):
                 salida += [x0 + u, y0 + v] if horizontal else [x0 + v, y0 + u]
             return salida
 
-        casco = "#4a3b38" if hundido else "#7f8c8d"
-        cubierta = "#33302f" if hundido else "#aab7b8"
-        cabina = "#252525" if hundido else "#5d6d7e"
-        self.create_polygon(*pts([(3, 7), (L - 16, 7), (L - 3, M / 2), (L - 16, M - 7), (3, M - 7)]),
-                            fill=casco, outline="#1b2631", width=2)
-        self.create_polygon(*pts([(8, 12), (L - 18, 12), (L - 10, M / 2), (L - 18, M - 12), (8, M - 12)]),
-                            fill=cubierta, outline="")
-        if n == 5 and not hundido:   #el portaaviones tiene pista
-            self.create_line(*pts([(14, M / 2), (L - 26, M / 2)]), fill="white", dash=(4, 3))
-        for u in ([L * 0.35] if n == 2 else [L * 0.30, L * 0.58]):
-            self.create_rectangle(*pts([(u - 7, M / 2 - 5), (u + 7, M / 2 + 5)]), fill=cabina, outline="")
+        tinta = "#071e32"
+        borde = "#75453f" if hundido else "#e0f1ec"
+        cubierta = "#513638" if hundido else "#6c98ae"
+        def casco(d, color):
+            a = M/2
+            puntos = [(4+d,6+d),(L-19,6+d),(L-4-d,a),(L-19,M-6-d),(4+d,M-6-d)]
+            self.create_polygon(*pts(puntos),fill=color,outline=tinta)
+        casco(0,borde)
+        casco(3,cubierta)
+        if hundido or n == 1:
+            return
+        a = M/2
+        if n == 5:
+            self.create_line(*pts([(12,a),(L-17,a)]),fill="white",width=2,dash=(7,4))
+            self.create_rectangle(*pts([(L*.4,7),(L*.6,13)]),fill=tinta)
+        else:
+            for u in (L*.29,L*.67):
+                self.create_oval(*pts([(u-6,a-6),(u+6,a+6)]),fill=tinta,outline=borde)
+                self.create_oval(*pts([(u-2,a-2),(u+2,a+2)]),fill=ACENTO,outline="")
+            u=L*.48
+            self.create_rectangle(*pts([(u-5,a-7),(u+5,a+7)]),fill=borde,outline=tinta)
+            self.create_line(*pts([(u+2,a-5),(u+2,a+5)]),fill=tinta,width=3)
+        self.create_line(*pts([(10,9),(10,M-9)]),fill="#ff754f",width=4)
 
-    def _llama(self, cx, cy, escala):
-        """Llama sobre una casilla tocada (se mueve un poco con self.fase)"""
-        j = self.fase % 3
-        s = escala
-        self.create_polygon(cx - 9 * s, cy + 10, cx - 6 * s, cy - 1 - j, cx - 2 * s, cy + 3,
-                            cx, cy - 12 * s - j, cx + 3 * s, cy + 1, cx + 7 * s, cy - 5 + j,
-                            cx + 9 * s, cy + 10, fill="#e67e22", outline="")
-        self.create_polygon(cx - 5 * s, cy + 10, cx - 1 * s, cy, cx + 1 * s, cy - 6 * s - j,
-                            cx + 4 * s, cy + 10, fill="#f4d03f", outline="")
+    def _naufragio(self, x, y):
+        """Remache oscuro con una cruz de cobre sobre el casco hundido."""
+        r = CELDA*.21
+        self.create_oval(x-r,y-r,x+r,y+r,fill="#251c29",outline="#ed886c")
+        for signo in (-1,1):
+            self.create_line(x-r*.53,y-r*.53*signo,x+r*.53,y+r*.53*signo,
+                             fill="#ffbc93",width=2,capstyle="round")
+
+    def _impacto(self, x, y):
+        r = CELDA*.36
+        self.create_oval(x-r,y-r,x+r,y+r,fill="#421f2a",outline="#ff8451",width=2)
+        for angulo in (30,150,210,330):
+            a = math.radians(angulo)
+            self.create_line(x+r*.78*math.cos(a),y+r*.78*math.sin(a),
+                             x+r*1.22*math.cos(a),y+r*1.22*math.sin(a),
+                             fill="#ffdfa0",width=2)
+        self._brasas(x,y)
+
+    def _brasas(self,x,y):
+        # Los puntos están expresados en proporción al tamaño de la celda.
+        t = self.ticks*.35+x*.07+y*.15
+        k = CELDA/36
+        def llama(color, escala):
+            puntos = [(-9,5),(-7,-6),(-4,0),(2*math.sin(t),-15+2*math.cos(t)),
+                      (5,-1),(8,-6),(9,6),(3,10),(-5,10)]
+            coords = [(x+a*k*escala,y+k*(8+(b-8)*escala)) for a,b in puntos]
+            self.create_polygon(coords,fill=color,smooth=True,tags="brasas")
+        llama("#ff5634",1)
+        llama("#ffad26",.75)
+        llama("#fff3ad",.45)
+        for j in (-1,1):
+            u = x+k*(6*j+math.sin(t))
+            v = y-k*(5+(self.ticks*.55+j*4+x)%9)
+            self.create_oval(u-1,v-1,u+1,v+1,fill="#ffe496",outline="",tags="brasas")
+
+    def _animar_brasas(self):
+        self.delete("brasas")
+        for i, valor in enumerate(self.codigo):
+            if valor == TOCADO:
+                f,c = divmod(i,TAMANO)
+                self._brasas(MARGEN+(c+.5)*CELDA,MARGEN+(f+.5)*CELDA)
 
     # ---- explosiones ----
     def _dibujar_explosion(self, e):
@@ -379,7 +412,7 @@ class TableroVista(tk.Canvas):
         if tipo in (RES_KRAKEN, RES_KRAKEN_MUERTO):
             fuera, medio, centro = "#8e44ad", "#d2b4de", "#ffffff"
         else:
-            fuera, medio, centro = "#e74c3c", "#f5b041", "#fcf3cf"
+            fuera, medio, centro = "#e74c3c", "#ffbc60", "#fcf3cf"
         escala = {RES_HUNDIDO: 1.6, RES_KRAKEN: 1.3, RES_KRAKEN_MUERTO: 2.2}.get(tipo, 1.0)
         r = (6 + 22 * t) * escala
         if t < 0.75:                         #bola de fuego
@@ -465,55 +498,108 @@ class TableroVista(tk.Canvas):
 
 
 # ---------------Pantallas------------
+def horizonte(master):
+    """Puerto al atardecer dibujado con formas de Canvas."""
+    c = tk.Canvas(master, width=820, height=215, bg=FONDO, highlightthickness=0)
+    c.pack(pady=(14, 8))
+    for y in range(215):
+        tono = (mezclar("#123958", "#ff9969", (y/145)**2) if y < 145
+                else mezclar("#157383", FONDO, (y-145)/69))
+        c.create_line(0,y,820,y,fill=tono)
+    c.create_oval(593,38,727,172,fill="#ffdf96",outline="")
+    for x,y in [(482,57),(510,43),(543,62),(754,33)]:
+        c.create_line(x-10,y,x-4,y-1,x,y+4,x+5,y-1,x+11,y,fill=FONDO,smooth=True,width=2)
+    for x,y in [(0,139),(375,145),(708,144)]:
+        c.create_polygon(x,y,x+40,y-12,x+60,y-9,x+95,y-28,x+170,146,x,146,fill="#31506a")
+    c.create_rectangle(0,145,820,156,fill="#197584",outline="")
+    for i in range(94):
+        x,y=(i*157)%815,146+(i*19)%63
+        c.create_line(x,y,x+8+i%34,y,fill="#ffc988" if 594<x<709 else "#3d99a1")
+    def barco(x,y,k):
+        def forma(color,*puntos):
+            c.create_polygon(*[v*k+(x if i%2==0 else y) for i,v in enumerate(puntos)],fill=color)
+        forma("#071d31",0,-25,203,-25,280,-39,250,0,15,0)
+        forma("#e87351",10,-9,257,-9,250,0,15,0)
+        forma("#14334b",30,-25,43,-45,169,-45,201,-25)
+        forma("#082339",73,-45,65,-70,88,-70,99,-45)
+        forma("#254962",107,-45,119,-78,152,-78,167,-45)
+        forma("#081f32",108,-65,104,-79,166,-79,157,-65)
+        forma("#091f33",128,-78,132,-123,135,-123,138,-78)
+        forma("#ff704c",135,-122,165,-116,135,-110)
+        for j in range(6):
+            a=112+j*8
+            forma("#ffe6a3",a,-76,a+5,-76,a+4,-71,a,-71)
+        for j in range(11):
+            a=31+j*17
+            forma("#8fcdd1",a,-19,a+6,-19,a+6,-16,a,-16)
+        c.create_line(x-55*k,y,x+251*k,y,fill="#abf2df",width=2)
+    barco(136,157,.37)
+    barco(326,165,.51)
+    barco(494,182,1.04)
+    c.create_text(38,32,text="★   F L O T A    D E L    P A C Í F I C O",anchor="w",fill="#ffdb91",font=("Segoe UI", -13,"bold"))
+    c.create_text(34,76,text="GUERRA NAVAL",anchor="w",fill="#fff7e4",font=("Segoe UI Black",-54,"bold"))
+    c.create_text(39,115,text="Despliega tu flota y sobrevive al Kraken.",anchor="w",fill="#081d31",font=("Segoe UI",-17,"bold"))
+
+
 class PantallaMenu(tk.Frame):
     def __init__(self, master, app):
         super().__init__(master, bg=FONDO)
-        cabecera = tk.Frame(self, bg=PANEL, highlightthickness=2, highlightbackground=ACENTO)
-        cabecera.pack(pady=(42, 22), ipadx=28, ipady=15)
-        etiqueta_texto(cabecera, "⚔  GUERRA NAVAL  ⚔", 38, True, ACENTO, PANEL).pack(pady=(8, 5))
-        etiqueta_texto(cabecera, "¡Hunde la flota enemiga antes de que hunda la tuya!", 15, False, TEXTO, PANEL).pack(pady=(0, 8))
+        horizonte(self)
+        etiqueta_texto(self,"ELIGE CÓMO JUGAR",11,True,"#88ded7").pack(pady=7)
         menu = tk.Frame(self, bg=FONDO)
         menu.pack(pady=8)
         opciones = [
-            ("⚓   Jugar en modo local (2 jugadores)", app.iniciar_local),
-            ("🌐   Crear partida en red LAN (servidor)", app.iniciar_servidor),
-            ("🔗   Unirse a partida en red LAN (cliente)", app.iniciar_cliente),
-            ("🏅   Perfil y estadísticas", app.mostrar_perfil),
-            ("📜   Reglas", app.mostrar_reglas),
-            ("✕   Salir", app.salir),
+            ("Dos jugadores", "En este equipo", app.iniciar_local),
+            ("Crear partida", "Servidor LAN", app.iniciar_servidor),
+            ("Unirse a partida", "Cliente LAN", app.iniciar_cliente),
         ]
-        # Control de música: solo suena en el menú, nunca durante la partida.
+        for i,(titulo,sub,accion) in enumerate(opciones):
+            color = (ACENTO,"#126477","#244669")[i]
+            b = boton(menu, titulo+"\n"+sub, accion, 19)
+            b.config(bg=color,fg=FONDO if not i else TEXTO,pady=19,
+                     font=("Segoe UI",-17,"bold"),cursor="hand2")
+            b.pack(side="left",padx=7)
+            b.bind("<Enter>",lambda e,w=b: w.config(bg="#8ae9db",fg=FONDO))
+            b.bind("<Leave>",lambda e,w=b,f=color: w.config(bg=f,fg=FONDO if f==ACENTO else TEXTO))
+        enlaces=tk.Frame(self,bg=FONDO)
+        enlaces.pack(pady=15)
+        for nombre,accion in [("Perfil y estadísticas",app.mostrar_perfil),
+                              ("Reglas",app.mostrar_reglas),("Salir",app.salir)]:
+            b=boton(enlaces,nombre,accion)
+            b.config(bg=PANEL,fg=TEXTO)
+            b.pack(side="left",padx=5)
+        # Control de música: menú y preparación de las flotas.
         self.musica_var = tk.BooleanVar(value=app.musica_habilitada)
         control_musica = tk.Checkbutton(
             self, text="♫ Música de fondo", variable=self.musica_var,
             command=lambda: app.configurar_musica(self.musica_var.get()),
-            font=("Times New Roman", 12, "bold"), bg=FONDO, fg=TEXTO,
+            font=("Segoe UI", 12, "bold"), bg=FONDO, fg=TEXTO,
             activebackground=FONDO, activeforeground=ACENTO,
             selectcolor=PANEL, cursor="hand2")
-        control_musica.pack(pady=(0, 12))
+        control_musica.pack(pady=(0, 8))
+        Costa(self)
 
-        for texto, accion in opciones:
-            b = boton(menu, texto, accion, 38)
-            b.configure(font=("Times New Roman", 12, "bold"), pady=10, cursor="hand2",
-                         highlightthickness=1, highlightbackground=ACENTO)
-            b.pack(pady=7, ipadx=8, fill="x")
-            b.bind("<Enter>", lambda e, w=b: w.configure(bg="#f8c471"))
-            b.bind("<Leave>", lambda e, w=b: w.configure(bg=ACENTO))
 
 class PantallaEspera(tk.Frame):
 
     def __init__(self, master, app, titulo, detalle):
         super().__init__(master, bg=FONDO)
-        etiqueta_texto(self, titulo, 22, True, ACENTO).pack(pady=(120, 12))
-        etiqueta_texto(self, detalle, 13).pack(pady=6)
+        horizonte(self)
+        etiqueta_texto(self, titulo, 22, True, ACENTO).pack(pady=(6, 12))
+        tk.Label(self,text=detalle,wraplength=780,font=FUENTE_NEGRITA,bg=PANEL,fg=TEXTO,pady=14,padx=12).pack(pady=6)
         boton(self, "Cancelar", app.volver_menu, 14).pack(pady=30)
 
 class PantallaRelevo(tk.Frame):
 
     def __init__(self, master, texto, al_continuar):
         super().__init__(master, bg=FONDO)
-        etiqueta_texto(self, texto, 22, True, ACENTO).pack(pady=(150, 24))
-        boton(self, "Estoy listo", al_continuar, 16).pack()
+        etiqueta_texto(self, "🔒", 48).pack(pady=(110, 0))
+        etiqueta_texto(self, texto, 22, True, ACENTO).pack(pady=(10, 8))
+        etiqueta_texto(self, "La pantalla está oculta para que nadie vea la flota del otro.", 12).pack(pady=(0, 22))
+        b = boton(self, "Estoy listo ▶", al_continuar, 18)
+        b.pack()
+        b.bind("<Return>", lambda e: al_continuar())     #con Enter o con la barra espaciadora también se continúa
+        b.focus_set()
 
 class PantallaColocacion(tk.Frame):
     """El jugador coloca sus 5 barcos con el mouse"""
@@ -529,8 +615,12 @@ class PantallaColocacion(tk.Frame):
         self.etiqueta_info = etiqueta_texto(self, "", 12)
         self.etiqueta_info.pack(pady=4)
 
-        self.vista = TableroVista(self, al_hacer_clic=self.colocar, al_pasar=self.previsualizar)
-        self.vista.pack(pady=6)
+        zona = tk.Frame(self,bg=FONDO)
+        zona.pack()
+        self.inventario = tk.Canvas(zona,width=228,height=324,bg=PANEL,highlightthickness=0)
+        self.inventario.pack(side="right",padx=(32,0))
+        self.vista = TableroVista(zona, al_hacer_clic=self.colocar, al_pasar=self.previsualizar)
+        self.vista.pack(side="left",pady=6)
         self.vista.bind("<Button-3>", lambda e: self.rotar())   #clic derecho para rotar
         self.vista.bind("<Button-2>", lambda e: self.rotar())   
 
@@ -545,9 +635,27 @@ class PantallaColocacion(tk.Frame):
             b.pack(side="left", padx=6)
         self.boton_listo = boton(barra, "Listo", self.listo)
         self.boton_listo.pack(side="left", padx=6)
+        boton(barra, "Menú", master.confirmar_salida).pack(side="left", padx=6)
         self.actualizar()
 
     def actualizar(self):
+        c = self.inventario
+        c.delete("all")
+        c.create_text(18,24,text=f"TU FLOTA     {self.indice} / {len(FLOTA)}",anchor="w",font=FUENTE_NEGRITA,fill=TEXTO)
+        for i,(nombre,tam) in enumerate(FLOTA):
+            y = 60 + 55*i
+            tono = "#74e6c6" if i < self.indice else ACENTO if i == self.indice else "#96b2c5"
+            if i == self.indice:
+                c.create_rectangle(0,y-16,228,y+37,fill="#224964",outline="")
+            c.create_text(18,y,text=nombre,anchor="w",font=FUENTE_NEGRITA,fill=tono)
+            c.create_text(206,y,text="✓" if i < self.indice else str(tam),anchor="e",font=FUENTE_NEGRITA,fill=tono)
+            fin = 18 + tam*29
+            c.create_polygon(18,y+15,fin,y+15,fin-10,y+25,24,y+25,fill=tono)
+            c.create_rectangle(32,y+10,fin-20,y+14,fill=tono,outline="")
+            for j in range(tam-1):
+                x = 47+29*j
+                c.create_line(x,y+15,x,y+25,fill=PANEL,width=2)
+
         self.vista.barcos = celdas_de(self.tablero)
         self.vista.mostrar(self.tablero.codificar(False))
         if self.indice < len(FLOTA):
@@ -620,30 +728,39 @@ class PantallaJuego(tk.Frame):
         super().__init__(master, bg=FONDO)
         self.app = app
         self.mi_turno = False
-        self.etiqueta_estado = etiqueta_texto(self, "", 15, True, ACENTO)
-        self.etiqueta_estado.pack(pady=(14, 6))
+        self.etiqueta_estado = tk.Label(self, text="", font=("Segoe UI", 16, "bold"),
+                                        fg="white", bg=GRIS_ESPERA)
+        self.etiqueta_estado.pack(fill="x", padx=14, pady=(10, 6), ipady=4)
         #KRAKEN: barra de vida y aviso rojo (solo se muestran en modo local cuando hay Kraken)
         self.etiqueta_kraken = etiqueta_texto(self, "", 13, True, "#e59866")
-        self.banner = tk.Label(self, text="", font=("Times New Roman", 16, "bold"),
+        self.banner = tk.Label(self, text="", font=("Segoe UI", 16, "bold"),
                                fg="white", bg="#c0392b")
         centro = tk.Frame(self, bg=FONDO)
         centro.pack()
         izq = tk.Frame(centro, bg=FONDO)
         izq.pack(side="left", padx=14)
-        etiqueta_texto(izq, "TU FLOTA", 12, True).pack()
+        self.titulo_propio = tk.Label(izq, text="⚓ TU FLOTA", font=("Segoe UI", 12, "bold"),
+                                      fg="white", bg=AZUL_PROPIO)
+        self.titulo_propio.pack(fill="x", pady=(0, 4), ipady=2)
         self.vista_propia = TableroVista(izq)
+        self.vista_propia.config(highlightthickness=3, highlightbackground=AZUL_PROPIO)
         self.vista_propia.pack()
 
         der = tk.Frame(centro, bg=FONDO)
         der.pack(side="left", padx=14)
-        etiqueta_texto(der, "FLOTA ENEMIGA (haz clic para disparar)", 12, True).pack()
-        self.vista_rival = TableroVista(der, al_hacer_clic=self.clic_rival)
+        self.titulo_rival = tk.Label(der, text="🎯 FLOTA ENEMIGA · dispara aquí",
+                                     font=("Segoe UI", 12, "bold"), fg="white", bg=ROJO_ENEMIGO)
+        self.titulo_rival.pack(fill="x", pady=(0, 4), ipady=2)
+        self.vista_rival = TableroVista(der, al_hacer_clic=self.clic_rival, al_pasar=self.apuntar)
+        self.vista_rival.config(highlightthickness=3, highlightbackground=ROJO_ENEMIGO)
         self.vista_rival.pack()
 
+        etiqueta_texto(self, "Mar azul = sin explorar  ·  ondas = agua  ·  brasas = tocado  ·  cruz = hundido",
+                       10, False, "#aab7c4").pack(pady=(6, 0))
         self.etiqueta_mensaje = etiqueta_texto(self, "", 13)
-        self.etiqueta_mensaje.pack(pady=10)
+        self.etiqueta_mensaje.pack(pady=(4, 4))
         if app.modo in ("servidor", "cliente"):   #las frases solo existen cuando hay dos computadoras
-            self.etiqueta_chat = etiqueta_texto(self, "", 12, False, "#f9e79f")
+            self.etiqueta_chat = Radio(self)
             self.etiqueta_chat.pack(pady=(0, 6))
         else:
             self.etiqueta_chat = None
@@ -654,8 +771,18 @@ class PantallaJuego(tk.Frame):
         self.boton_turno = boton(barra, "Terminar turno", lambda: None)
         self.boton_revancha = boton(barra, "Jugar otra vez", lambda: None)
         boton(barra, "Salir al menú", app.confirmar_salida).pack(side="left", padx=6)
+        self.boton_sonido = boton(barra, "🔊 Sonido" if app.sonidos.activo else "🔇 Silencio", self.alternar_sonido)
+        self.boton_sonido.pack(side="left", padx=6)
+        self.musica = tk.BooleanVar(value=app.musica_habilitada)
+        tk.Checkbutton(barra, text="♫ Música", variable=self.musica, font=FUENTE,
+                       bg=FONDO, fg=TEXTO, selectcolor=PANEL, activebackground=PANEL,
+                       activeforeground=ACENTO, cursor="hand2",
+                       command=lambda: app.configurar_musica(self.musica.get())).pack(side="left", padx=4)
         if self.etiqueta_chat is not None:
             boton(barra, "💬 Frases", app.abrir_frases).pack(side="left", padx=6)
+
+        Costa(self)
+        self.pulpo = AvisoKraken(self)
 
     def actualizar_tableros(self, propio, rival, barcos_propio=None, barcos_rival=None):
         self.vista_propia.barcos = barcos_propio
@@ -663,19 +790,93 @@ class PantallaJuego(tk.Frame):
         self.vista_propia.mostrar(propio)
         self.vista_rival.mostrar(rival)
 
+    def poner_nombres(self, propio, rival):
+        """Rotula los tableros con los nombres para que nadie confunda cuál es cuál"""
+        self.titulo_propio.config(text=f"⚓ TU FLOTA · {propio}")
+        self.titulo_rival.config(text=f"RIVAL  ·  {rival}")
+
     def poner_turno(self, mio, nombre_rival):
         self.mi_turno = mio
+        self.vista_rival.preview = None
         if mio:
-            self.etiqueta_estado.config(text="Tu turno: dispara al tablero enemigo")
+            self.etiqueta_estado.config(text="TU TURNO   •   Elige una casilla en el tablero derecho", bg=VERDE_TURNO)
         else:
-            self.etiqueta_estado.config(text=f"Turno de {nombre_rival}...")
+            self.etiqueta_estado.config(text=f"⏳ Turno de {nombre_rival}... espera", bg=GRIS_ESPERA)
         self.vista_rival.config(cursor="crosshair" if mio else "arrow")
+
+    def apuntar(self, celda):
+        """Resalta la casilla bajo el mouse en el tablero enemigo: verde = se puede disparar, roja = ya atacada"""
+        v = self.vista_rival
+        if not self.mi_turno or celda is None:
+            if v.preview is not None:
+                v.preview = None
+                v.dibujar()
+            return
+        if v.preview and v.preview[0] == [celda]:
+            return
+        fila, col = celda
+        libre = v.codigo[fila * TAMANO + col] == AGUA or (v.kraken is not None and celda in v.kraken)
+        v.preview = ([celda], libre)
+        v.dibujar()
+
+    def alternar_sonido(self):
+        activo = self.app.alternar_sonido()
+        self.boton_sonido.config(text="🔊 Sonido" if activo else "🔇 Silencio")
 
     def mostrar_mensaje(self, texto):
         self.etiqueta_mensaje.config(text=texto)
 
+    def lanzar_tinta(self, destino, fila, col, resultado, origen, al_llegar=None):
+        """Mantiene visible el punto de lanzamiento hasta que llega la esfera."""
+        self.en_vuelo = True
+        rival = self.vista_rival
+        final = rival.kraken
+        rival.kraken = origen
+        rival.nadando = None
+        rival.dibujar()
+        flota = "Tu flota" if destino is self.vista_propia else "Flota rival"
+        efecto = "barco hundido" if resultado == RES_HUNDIDO else "impacto"
+        self.pulpo.anunciar("ataque", f"{flota}   •   {chr(65+fila)}{col+1}   •   {efecto}")
+        self.app.reproducir_sonido("kraken")
+        x0, y0 = rival._centro_zona(origen)
+        x1 = MARGEN + (col+.5)*CELDA
+        y1 = MARGEN + (fila+.5)*CELDA
+        vistas = (rival, self.vista_propia)
+        def paso(n):
+            for v in vistas:
+                v.tinta = []
+            if n < 25:
+                dx = destino.winfo_rootx()-rival.winfo_rootx()
+                dy = destino.winfo_rooty()-rival.winfo_rooty()
+                for j in range(8,-1,-1):
+                    t = max(0,(n-j*.55)/24)
+                    x = x0+(x1+dx-x0)*t
+                    y = y0+(y1+dy-y0)*t
+                    y -= min(72,y-14)*math.sin(math.pi*t)
+                    for v in vistas:
+                        u = x+rival.winfo_rootx()-v.winfo_rootx()
+                        a = y+rival.winfo_rooty()-v.winfo_rooty()
+                        v.tinta.append((u,a,12-j,"#ae73ff" if j else "#59268a"))
+                        if not j:
+                            v.tinta.append((u-2,a-3,6,"#f8ddff"))
+                self.after(30,paso,n+1)
+            else:
+                rival.kraken = final
+                self.en_vuelo = False
+                if al_llegar:
+                    al_llegar()
+                destino.explotar(fila,col,resultado)
+                destino.sacudir(7)
+                self.app.reproducir_sonido("hundido" if resultado == RES_HUNDIDO else "tocado")
+            for v in vistas:
+                if n < 25:
+                    v.dibujar_tinta()
+                else:
+                    v.dibujar()
+        paso(0)
+
     def clic_rival(self, fila, col):
-        if not self.mi_turno:
+        if getattr(self,"en_vuelo",False) or not self.mi_turno:
             return
         if self.app.disparar(fila, col):
             self.mi_turno = False
@@ -685,8 +886,8 @@ class PantallaJuego(tk.Frame):
 
     def pedir_terminar_turno(self, comando):
         """Modo local:después de disparar, hay que presionar para pasar la computadora"""
-        self.etiqueta_estado.config(text="Disparo realizado")
-        self.boton_turno.config(command=comando)
+        self.etiqueta_estado.config(text="Disparo realizado. Pasando el turno...", bg=GRIS_ESPERA)
+        self.boton_turno.config(command=comando, text="Siguiente ▶")
         self.boton_turno.pack(side="left", padx=6)
 
     def mostrar_revancha(self, comando):
@@ -696,28 +897,17 @@ class PantallaJuego(tk.Frame):
 
     def esperando_revancha(self):
         self.boton_revancha.config(state="disabled")
-        self.etiqueta_estado.config(text="Esperando la respuesta del otro jugador...")
+        self.etiqueta_estado.config(text="Esperando la respuesta del otro jugador...", bg=GRIS_ESPERA)
 
     def terminar(self, texto):
         self.mi_turno = False
-        self.etiqueta_estado.config(text=texto)
+        self.etiqueta_estado.config(text=texto, bg="#b8860b")
         self.vista_rival.config(cursor="arrow")
 
     def mostrar_frase(self, texto, propia):
-        """Muestra la última frase (enviada o recibida) y la borra a los pocos segundos"""
-        if self.etiqueta_chat is None:
-            return
-        self.etiqueta_chat.config(text=texto, fg="#aed6f1" if propia else "#f9e79f")
-        self.after(8000, lambda: self._borrar_frase(texto))
+        if self.etiqueta_chat is not None:
+            self.etiqueta_chat.emitir(texto, propia)
 
-    def _borrar_frase(self, texto):
-        try:
-            if self.etiqueta_chat.cget("text") == texto:
-                self.etiqueta_chat.config(text="")
-        except tk.TclError:     #la pantalla ya se cerró
-            pass
-
-    # ---- KRAKEN ----
     def poner_kraken(self, kraken):
         """Muestra u oculta al Kraken en el tablero enemigo y su barra de vida"""
         previo = self.vista_rival.kraken
@@ -745,13 +935,14 @@ class PantallaJuego(tk.Frame):
     def alerta(self, texto, color="#c0392b", veces=6):
         """Banner que parpadea unos segundos (rojo para alerta, verde para victoria)"""
         self.banner.config(text=texto)
-        self.banner.pack(before=self.etiqueta_estado, fill="x")
+        self.banner.place(x=0,y=8,relwidth=1)
+        self.banner.lift()
         self._parpadear(veces, color)
 
     def _parpadear(self, veces, color):
         try:
             if veces == 0:
-                self.banner.pack_forget()
+                self.banner.place_forget()
                 return
             self.banner.config(bg=color if veces % 2 == 0 else FONDO)
             self.after(300, lambda: self._parpadear(veces - 1, color))
@@ -787,10 +978,15 @@ class App(tk.Tk):
         super().__init__()
         self.title("Guerra Naval")
         self.configure(bg=FONDO)
-        self.geometry("900x660")
-        self.minsize(860, 640)
+        try:   #que la ventana quepa también en pantallas bajas (laptops de 768 px de alto)
+            alto = max(600, min(760, self.winfo_screenheight() - 90))
+        except (TypeError, tk.TclError):
+            alto = 700
+        global CELDA
+        CELDA = 28 if alto < 650 else 32 if alto < 700 else 36
+        self.geometry(f"900x{alto}")
+        self.minsize(860, min(alto, 640))
         self.cola = queue.Queue()
-        self.hundidos_lan = 0
         self.sonidos = Sonidos(activo=True)
         self.perfiles = PerfilesCapitanes()
         self.musica_habilitada = True
@@ -800,6 +996,8 @@ class App(tk.Tk):
         self.motor = None           # ServidorJuego o ClienteJuego
         self.partida = None         # PartidaLocal
         self.panel_frases = None    # ventanita de frases (si está abierta)
+        self._relevo_id = None      # modo local: temporizador que pasa el turno solo
+        self.local_relevo = True    # modo local: ¿mostrar pantalla de relevo entre turnos?
         self.protocol("WM_DELETE_WINDOW", self.salir)
         self.mostrar(PantallaMenu(self, self))
         self.after(100, self.revisar_cola)
@@ -810,21 +1008,25 @@ class App(tk.Tk):
             self.cerrar_panel_frases()      #la ventanita de frases solo existe durante la partida
         if self.pantalla is not None:
             self.pantalla.destroy()
+        if self.musica_habilitada and not isinstance(pantalla, PantallaRelevo):
+            self.sonidos.iniciar_musica(isinstance(pantalla, PantallaJuego))
         self.pantalla = pantalla
         self.pantalla.pack(fill="both", expand=True)
 
     def configurar_musica(self, habilitada):
-        """La música ambiental está reservada para el menú principal."""
+        """El volumen baja durante la partida."""
         self.musica_habilitada = bool(habilitada)
-        if self.musica_habilitada and self.modo is None:
-            self.sonidos.iniciar_musica()
+        if self.musica_habilitada:
+            self.sonidos.iniciar_musica(isinstance(self.pantalla, PantallaJuego))
         else:
             self.sonidos.detener_musica()
 
     def volver_menu(self):
+        self._cancelar_relevo()
         if self.motor:
             self.motor.cerrar()
         self.motor = None
+        self.cola = queue.Queue()
         self.partida = None
         self.modo = None
         self.mostrar(PantallaMenu(self, self))
@@ -836,6 +1038,7 @@ class App(tk.Tk):
             self.volver_menu()
 
     def salir(self):
+        self._cancelar_relevo()
         if self.motor:
             self.motor.cerrar()
         self.sonidos.detener_musica()
@@ -856,23 +1059,27 @@ class App(tk.Tk):
                  f"Torneos ganados: {perfil['torneos_ganados']}\n\nMedallas: {medallas}")
         messagebox.showinfo("Perfil del capitán", texto)
 
-    def registrar_resultado_perfil(self, nombre, victoria, hundidos, modo):
-        try:
-            self.perfiles.registrar_partida(nombre, victoria, hundidos, modo=modo)
-        except OSError:
-            pass  # Un error de guardado no interrumpe el final de la partida.
+    def registrar_resultado_perfiles(self, nombres, ganador, modo):
+        for nombre in nombres:
+            if nombre:
+                try:
+                    self.perfiles.registrar_partida(nombre, nombre == ganador, modo=modo)
+                except OSError:
+                    pass   # si no se puede guardar el perfil, la partida igual debe terminar bien
 
     def preguntar(self, titulo, texto, inicial=""):
         respuesta = simpledialog.askstring(titulo, texto, initialvalue=inicial, parent=self)
         return None if respuesta is None else respuesta.strip()
 
     # -------------eventos de red------------
-    def encolar(self, tipo, **datos):
-        self.cola.put((tipo, datos))
+    def receptor(self):
+        # Las respuestas tardías de una sala cancelada quedan en su cola anterior.
+        cola = self.cola
+        return lambda tipo, **datos: cola.put((tipo, datos))
 
     def revisar_cola(self):
         try:
-            while True:
+            while not getattr(self.pantalla, "en_vuelo", False):
                 tipo, datos = self.cola.get_nowait()
                 self.manejar_evento(tipo, datos)
         except queue.Empty:
@@ -883,7 +1090,19 @@ class App(tk.Tk):
     def pantalla_de_juego(self):
         if not isinstance(self.pantalla, PantallaJuego):
             self.mostrar(PantallaJuego(self, self))
+            if self.motor is not None:
+                self.pantalla.poner_nombres(getattr(self.motor, "nombre", "Tú"),
+                                            getattr(self.motor, "nombre_rival", "el rival"))
         return self.pantalla
+
+    def alternar_sonido(self):
+        """Silencia o activa todos los sonidos. Devuelve True si quedaron activados"""
+        self.sonidos.activo = not self.sonidos.activo
+        if not self.sonidos.activo:
+            self.sonidos.detener_musica()
+        elif self.musica_habilitada:
+            self.sonidos.iniciar_musica(isinstance(self.pantalla, PantallaJuego))
+        return self.sonidos.activo
 
     def reproducir_sonido(self, nombre):
         """Reproduce un efecto de sonido sin interrumpir la interfaz."""
@@ -897,11 +1116,10 @@ class App(tk.Tk):
             return
 
         if tipo == "conectado":
-            self.hundidos_lan = 0
             self.mostrar(PantallaColocacion(self, f"Coloca tus barcos (rival: {d['rival']})",
                                             self.flota_lista_red))
         elif tipo == "estado":
-            self.pantalla_de_juego().actualizar_tableros(d["propio"], d["rival"])
+            self.pantalla_de_juego().actualizar_tableros(d["propio"], d["rival"], self.flota_propia, d.get("hundidos", []))
         elif tipo == "turno":
             self.pantalla_de_juego().poner_turno(d["mio"], d["nombre"])
         elif tipo == "kraken":
@@ -911,13 +1129,13 @@ class App(tk.Tk):
             if evento == "aparicion":
                 self.reproducir_sonido("kraken")
                 pantalla.vista_rival.emerger()
-                pantalla.alerta("⚠ ¡EL KRAKEN HA DESPERTADO! ⚠")
+                pantalla.pulpo.anunciar("alarma")
             elif evento == "derrotado":
                 self.reproducir_sonido("victoria")
-                pantalla.alerta("🏆 ¡KRAKEN DERROTADO! 🏆", "#b8860b", 10)
+                pantalla.pulpo.anunciar("derrota")
             elif evento == "huida":
                 self.reproducir_sonido("kraken")
-                pantalla.alerta("¡EL KRAKEN SE HA SUMERGIDO!", "#7d3c98")
+                pantalla.pulpo.anunciar("huye")
             elif evento == "golpe":
                 self.reproducir_sonido("kraken")
         elif tipo == "clima":
@@ -932,14 +1150,10 @@ class App(tk.Tk):
             jugador = d.get("jugador")
             es_mio = (jugador == 1) if self.modo == "servidor" else (jugador == 2)
             vista = pantalla.vista_propia if es_mio else pantalla.vista_rival
-            vista.explotar(d["fila"], d["col"], d.get("resultado", RES_HUNDIDO))
-            vista.sacudir(7)
-            self.reproducir_sonido("kraken")
-            pantalla.alerta("¡ATAQUE DEL KRAKEN!", "#7d3c98")
+            pantalla.lanzar_tinta(vista, d["fila"], d["col"], d["resultado"],
+                                   pantalla.vista_rival.kraken)
         elif tipo == "resultado":
             resultado = d["resultado"]
-            if d["mio"] and resultado == RES_HUNDIDO:
-                self.hundidos_lan += 1
             if resultado == RES_AGUA:
                 self.reproducir_sonido("agua")
             elif resultado == RES_HUNDIDO:
@@ -967,14 +1181,14 @@ class App(tk.Tk):
             texto = "¡GANASTE🏆!" if d["gane"] else f"Ganó {d['ganador']}"
             if self.motor:
                 # Solo se guarda el resultado del jugador de ESTA computadora, no el del rival
-                self.registrar_resultado_perfil(self.motor.nombre, d["gane"], self.hundidos_lan, "LAN")
+                mi_nombre = getattr(self.motor, "nombre", "")
+                self.registrar_resultado_perfiles([mi_nombre], mi_nombre if d["gane"] else "", "LAN")
             pantalla = self.pantalla_de_juego()
             pantalla.terminar(texto)
-            pantalla.alerta("🏆 " + texto + " 🏆", "#b8860b", 10)
             pantalla.mostrar_revancha(self.pedir_revancha)
-            self.after(900, lambda: messagebox.showinfo("Fin de la partida", texto))
+            premiacion(pantalla, d["ganador"], d["gane"])
+            pantalla.after(450, lambda: self.reproducir_sonido('victoria' if d['gane'] else 'derrota'))
         elif tipo == "revancha":
-            self.hundidos_lan = 0
             self.mostrar(PantallaColocacion(self, "¡Revancha! Coloca tus barcos", self.flota_lista_red))
         elif tipo == "sin_revancha":
             messagebox.showinfo("Revancha", "El otro jugador no quiere jugar otra vez.")
@@ -989,7 +1203,12 @@ class App(tk.Tk):
             self.volver_menu()
 
     def flota_lista_red(self, tablero):
-        self.motor.fijar_flota(tablero)
+        self.flota_propia = celdas_de(tablero)
+        try:
+            self.motor.fijar_flota(tablero)
+        except OSError:
+            self.manejar_evento("desconexion", {})
+            return
         self.pantalla.esperar()
 
     def pedir_revancha(self):
@@ -1024,37 +1243,63 @@ class App(tk.Tk):
     def disparar(self, fila, col):
         if self.modo == "local":
             return self.disparar_local(fila, col)
-        return self.motor.disparar(fila, col)
+        try:
+            return self.motor.disparar(fila, col)
+        except OSError:
+            self.cola.put(("desconexion", {}))
+            return False
 
     # -----------modo servidor/cliente----------
     def iniciar_servidor(self):
         nombre = self.preguntar("Crear partida", "Tu nombre:", "Servidor")
         if nombre is None:
             return
-        self.sonidos.detener_musica()
         self.modo = "servidor"
-        self.motor = ServidorJuego(limpiar_nombre(nombre, "Servidor"), self.encolar)
+        self.motor = ServidorJuego(limpiar_nombre(nombre, "Servidor"), self.receptor())
         try:
-            ip = self.motor.iniciar(PUERTO)
+            puerto = PUERTO
+            try:
+                self.motor.iniciar(puerto)
+            except OSError as error:
+                if error.errno not in (48, 98, 10048):
+                    raise
+                puerto = PUERTO + 1
+                self.motor.iniciar(puerto)
         except OSError as e:
-            messagebox.showerror("Error", f"No se pudo abrir el puerto {PUERTO}.\n{e}")
+            messagebox.showerror(
+                "No se pudo crear la partida",
+                f"No se pudo abrir el puerto {puerto}.\n\nLo más probable es que ya haya otro juego abierto "
+                f"como servidor en esta computadora. Ciérralo e inténtalo de nuevo.\n\nDetalle técnico: {e}")
             self.volver_menu()
             return
-        self.mostrar(PantallaEspera(self, self, "Esperando al otro jugador...",
-                                    f"Dile que se una a la IP:  {ip}   (puerto {PUERTO})"))
+        ips = ips_locales()
+        detalle = "En la misma red, comparte esta dirección\n" + (
+            "   ·   ".join(f"{ip}:{puerto}" for ip in ips)
+            or "Consulta la IPv4 de Wi-Fi con ipconfig y añade :" + str(puerto))
+        detalle += f"\n\nPara jugar en dos ventanas de esta computadora usa 127.0.0.1:{puerto}"
+        self.mostrar(PantallaEspera(self, self, "Esperando al otro jugador...", detalle))
 
     def iniciar_cliente(self):
         nombre = self.preguntar("Unirse a partida", "Tu nombre:", "Cliente")
         if nombre is None:
             return
-        host = self.preguntar("Unirse a partida", "IP del servidor (ej. 192.168.1.10):", "127.0.0.1")
+        host = self.preguntar("Unirse a partida", "IP del servidor (ej. 192.168.1.10) o IP:puerto.\nEn el mismo equipo usa 127.0.0.1.")
         if not host:
             return
-        self.sonidos.detener_musica()
+        direccion, separador, numero = host.partition(":")
+        try:
+            host = str(ipaddress.IPv4Address(direccion.strip())) if direccion.lower() != "localhost" else "127.0.0.1"
+            puerto = int(numero) if separador else PUERTO
+            if not 1 <= puerto <= 65535:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Dirección inválida", "Escribe una IPv4 como 192.168.1.10 o 192.168.1.10:5000.")
+            return
         self.modo = "cliente"
-        self.motor = ClienteJuego(limpiar_nombre(nombre, "Cliente"), self.encolar)
-        self.motor.conectar(host, PUERTO)
-        self.mostrar(PantallaEspera(self, self, "Conectando...", f"Buscando al servidor en {host}"))
+        self.motor = ClienteJuego(limpiar_nombre(nombre, "Cliente"), self.receptor())
+        self.motor.conectar(host, puerto)
+        self.mostrar(PantallaEspera(self, self, "Conectando...",
+                                    f"Buscando al servidor en {host}:{puerto}\n(si no responde en 10 segundos, te diré qué revisar)"))
 
     # -----------modo local------------
     def iniciar_local(self):
@@ -1064,15 +1309,12 @@ class App(tk.Tk):
         n2 = self.preguntar("Modo local", "👤Nombre del Jugador 2:", "Jugador 2")
         if n2 is None:
             return
-        n1 = limpiar_nombre(n1, "Jugador 1")
-        n2 = limpiar_nombre(n2, "Jugador 2")
-        while n2.casefold() == n1.casefold():
-            messagebox.showinfo("Perfiles de capitán", "Usen nombres distintos para guardar sus resultados.")
-            nombre = self.preguntar("Modo local", "Nombre del Jugador 2:", "Jugador 2")
-            if nombre is None:
-                return
-            n2 = limpiar_nombre(nombre, "Jugador 2")
-        self.sonidos.detener_musica()
+        self.local_relevo = messagebox.askyesno(
+            "Modo local",
+            "¿Ocultar la pantalla entre turnos?\n\n"
+            "SÍ: aparece una pantalla de relevo para que cada jugador tape su flota "
+            "(recomendado si comparten la computadora).\n"
+            "NO: el turno pasa directo, más rápido.")
         self.modo = "local"
         self.partida = PartidaLocal(n1, n2)
         self.local_colocar(1)
@@ -1096,11 +1338,20 @@ class App(tk.Tk):
         pantalla = PantallaJuego(self, self)
         self.mostrar(pantalla)
         rival = 3 - p.turno
-        pantalla.actualizar_tableros(p.tableros[p.turno].codificar(False),
-                                     p.tableros[rival].codificar(True),
-                                     celdas_de(p.tableros[p.turno]))
+        # La flota dañada conserva su aspecto anterior hasta el impacto.
+        propios, enemigos = p.tableros[p.turno], p.tableros[rival]
+        for aviso in p.avisos:
+            if aviso[0] == "ataque":
+                if aviso[2] == p.turno:
+                    propios = aviso[-1]
+                else:
+                    enemigos = aviso[-1]
+        pantalla.actualizar_tableros(propios.codificar(False), enemigos.codificar(True),
+                                     celdas_de(propios), enemigos.hundidos())
         pantalla.poner_turno(True, "")
-        pantalla.etiqueta_estado.config(text=f"Turno de {p.nombres[p.turno]}: dispara al tablero enemigo")
+        pantalla.poner_nombres(p.nombres[p.turno], p.nombres[rival])
+        pantalla.etiqueta_estado.config(
+            text=f"🎯 Turno de {p.nombres[p.turno]}: haz clic en el tablero ROJO (el enemigo)")
         pantalla.poner_kraken(p.kraken)           #KRAKEN
         pantalla.vista_propia.poner_tormenta(p.tormenta_activa)
         pantalla.vista_rival.poner_tormenta(p.tormenta_activa)
@@ -1121,38 +1372,27 @@ class App(tk.Tk):
             pantalla.alerta("⚡ ¡TORMENTA MARINA! ⚡", "#34495e", 10)
             espera = 500
         elif tipo == "calma":
-            pantalla.vista_propia.poner_tormenta(False)
-            pantalla.vista_rival.poner_tormenta(False)
-        elif tipo == "alarma":
-            self.reproducir_sonido("kraken")
-            titulo = "¡EL KRAKEN HA VUELTO!" if "VUELTO" in texto else "¡EL KRAKEN HA DESPERTADO!"
-            pantalla.alerta(f"⚠ {titulo} ⚠")
-            pantalla.vista_rival.emerger()    #sale del agua creciendo
-            espera = 1100                     #se deja ver antes del mensaje
-        elif tipo == "ataque":
-            self.reproducir_sonido("kraken")
-            jugador, f, c, resultado = extra
-            vista = pantalla.vista_propia if jugador == p.turno else pantalla.vista_rival
-            vista.explotar(f, c, resultado)
-            espera = 900                  #se deja ver la explosion antes del mensaje
-        self.after(espera, lambda: self._decir_aviso(pantalla, tipo, texto))
-
-    def _decir_aviso(self, pantalla, tipo, texto):
-        if self.pantalla is not pantalla:     #el jugador ya cambio de pantalla
-            return
-        if tipo == "tormenta":
-            pantalla.alerta("⚡ ¡TORMENTA MARINA! ⚡", "#34495e", 10)
-        elif tipo == "calma":
-            pantalla.vista_propia.poner_tormenta(False)
-            pantalla.vista_rival.poner_tormenta(False)
             pantalla.alerta("El mar vuelve a la calma", "#2a7ab0", 4)
+            pantalla.vista_propia.poner_tormenta(False)
+            pantalla.vista_rival.poner_tormenta(False)
         elif tipo == "alarma":
-            messagebox.showwarning("¡ALERTA MARINA!", texto)
+            self.reproducir_sonido("kraken")
+            pantalla.pulpo.anunciar("regreso" if "VUELTO" in texto else "alarma")
+            pantalla.vista_rival.emerger()
+        elif tipo == "huye":
+            pantalla.pulpo.anunciar("huye")
         elif tipo == "ataque":
-            messagebox.showwarning("¡ATAQUE DEL KRAKEN!", texto)
-        else:
-            messagebox.showinfo("El Kraken se fue", texto)
-        self.mostrar_avisos_kraken(pantalla)    #siguiente aviso, si queda alguno
+            jugador, f, c, resultado, origen, anterior = extra
+            vista = pantalla.vista_propia if jugador == p.turno else pantalla.vista_rival
+            def impacto():
+                tablero = p.tableros[jugador]
+                oculto = jugador != p.turno
+                vista.barcos = tablero.hundidos() if oculto else celdas_de(tablero)
+                vista.mostrar(tablero.codificar(oculto))
+                pantalla.after(550, lambda: self.mostrar_avisos_kraken(pantalla))
+            pantalla.lanzar_tinta(vista, f, c, resultado, origen, impacto)
+            return
+        pantalla.after(espera, lambda: self.mostrar_avisos_kraken(pantalla))
 
     def disparar_local(self, fila, col):
         p = self.partida
@@ -1176,20 +1416,13 @@ class App(tk.Tk):
             pantalla.mostrar_mensaje(describir_jugada(resultado, p.nombres[jugador], fila, col))
             if resultado == RES_KRAKEN_MUERTO:
                 self.reproducir_sonido("victoria")
-                pantalla.alerta("🏆 ¡LOS HÉROES DEL OCÉANO HAN SALVADO LA FLOTA! 🏆", "#27ae60", 8)
-                self.after(900, lambda: messagebox.showinfo(
-                    "¡JEFE DERROTADO!",
-                    "🏆 ¡LOS HÉROES DEL OCÉANO HAN SALVADO LA FLOTA!\n\n"
-                    "¡El Kraken fue derrotado!"))
+                pantalla.pulpo.anunciar("derrota")
             else:
                 self.reproducir_sonido("tocado")
-            pantalla.pedir_terminar_turno(self.local_siguiente_turno)
+            self._despues_de_disparar_local(pantalla)
             return True
         if p.ganador:
-            for participante, nombre in p.nombres.items():
-                self.registrar_resultado_perfil(
-                    nombre, participante == p.ganador, p.hundidos[participante], "local"
-                )
+            self.registrar_resultado_perfiles(list(p.nombres.values()), p.nombres[p.ganador], "local")
             # al final se revelan los dos tableros completos
             pantalla.actualizar_tableros(p.tableros[jugador].codificar(False),
                                          p.tableros[rival].codificar(False),
@@ -1197,18 +1430,18 @@ class App(tk.Tk):
             pantalla.vista_rival.explotar(fila, col, resultado)
             texto = f"¡Ganó {p.nombres[jugador]}🏆!"
             pantalla.terminar(texto)
-            pantalla.alerta("🏆 " + texto + " 🏆", "#b8860b", 10)
             pantalla.mostrar_mensaje(describir_jugada(resultado, p.nombres[jugador], fila, col))
             pantalla.mostrar_revancha(self.local_revancha)
-            self.after(900, lambda: messagebox.showinfo("Fin de la partida", texto))
+            premiacion(pantalla, p.nombres[jugador], True)
+            pantalla.after(450, lambda: self.reproducir_sonido('victoria'))
         else:
             pantalla.actualizar_tableros(p.tableros[jugador].codificar(False),
                                          p.tableros[rival].codificar(True),
-                                         celdas_de(p.tableros[jugador]))
+                                         celdas_de(p.tableros[jugador]), p.tableros[rival].hundidos())
             pantalla.vista_rival.explotar(fila, col, resultado)
             pantalla.vista_rival.sacudir(7)
             pantalla.mostrar_mensaje(describir_jugada(resultado, p.nombres[jugador], fila, col))
-            pantalla.pedir_terminar_turno(self.local_siguiente_turno)
+            self._despues_de_disparar_local(pantalla)
         return True
 
     def local_revancha(self):
@@ -1217,12 +1450,32 @@ class App(tk.Tk):
         self.partida = PartidaLocal(p.nombres[1], p.nombres[2])
         self.local_colocar(1)
 
+    def _despues_de_disparar_local(self, pantalla):
+        """Modo local: se ve el resultado un momento y el turno pasa solo, sin botones que apretar"""
+        pantalla.pedir_terminar_turno(self.local_siguiente_turno)   #botón «Siguiente» por si quieren saltar la pausa
+        self._cancelar_relevo()
+        self._relevo_id = self.after(PAUSA_TURNO_MS, self.local_siguiente_turno)
+
+    def _cancelar_relevo(self):
+        if self._relevo_id is not None:
+            try:
+                self.after_cancel(self._relevo_id)
+            except tk.TclError:
+                pass
+            self._relevo_id = None
+
     def local_siguiente_turno(self):
+        self._cancelar_relevo()
+        if self.modo != "local" or self.partida is None:     #ya salieron de la partida
+            return
         self.partida.pasar_turno()
         self.partida.avanzar_kraken()     #KRAKEN: puede aparecer o atacar
-        self.mostrar(PantallaRelevo(
-            self, f"Turno de {self.partida.nombres[self.partida.turno]}. Pásale la computadora.",
-            self.local_turno))
+        if self.local_relevo:
+            self.mostrar(PantallaRelevo(
+                self, f"Turno de {self.partida.nombres[self.partida.turno]}. Pásale la computadora.",
+                self.local_turno))
+        else:
+            self.local_turno()
 
 
 def main():
